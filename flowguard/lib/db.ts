@@ -1,134 +1,212 @@
-import Database from 'better-sqlite3';
+import fs from 'fs';
 import path from 'path';
 
-const dbPath = path.join(process.cwd(), 'data', 'flowguard.db');
-
-let db: Database.Database | null = null;
-
-export function getDb(): Database.Database {
-  if (!db) {
-    db = new Database(dbPath);
-    db.pragma('journal_mode = WAL');
-    initializeSchema();
-  }
-  return db;
+interface MeterReading {
+  id: number;
+  meter_id: string;
+  reading_value: number;
+  flow_rate: number;
+  temperature?: number;
+  pressure?: number;
+  timestamp: string;
 }
 
-function initializeSchema() {
-  const db = getDb();
+interface Alert {
+  id: number;
+  meter_id: string;
+  alert_type: string;
+  severity: string;
+  message: string;
+  leak_probability: number;
+  is_resolved: boolean;
+  created_at: string;
+}
+
+interface Database {
+  meter_readings: MeterReading[];
+  alerts: Alert[];
+}
+
+const dataDir = path.join(process.cwd(), '.data');
+const dbFile = path.join(dataDir, 'flowguard.json');
+
+function ensureDir() {
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+}
+
+function loadDb(): Database {
+  ensureDir();
   
-  // Meter readings table
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS meter_readings (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      meter_id TEXT NOT NULL,
-      reading_value REAL NOT NULL,
-      flow_rate REAL NOT NULL,
-      temperature REAL,
-      pressure REAL,
-      timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
-  `);
-
-  // Alerts table
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS alerts (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      meter_id TEXT NOT NULL,
-      alert_type TEXT NOT NULL,
-      severity TEXT NOT NULL,
-      message TEXT NOT NULL,
-      leak_probability REAL DEFAULT 0,
-      is_resolved BOOLEAN DEFAULT 0,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      resolved_at DATETIME
-    );
-  `);
-
-  // Seed data if empty
-  const meterCount = db.prepare('SELECT COUNT(*) as count FROM meter_readings').get() as any;
-  if (meterCount.count === 0) {
-    seedData();
+  if (fs.existsSync(dbFile)) {
+    const data = fs.readFileSync(dbFile, 'utf-8');
+    return JSON.parse(data);
   }
+  
+  // Initialize empty database
+  const initialDb: Database = {
+    meter_readings: [],
+    alerts: []
+  };
+  
+  // Seed data
+  seedData(initialDb);
+  saveDb(initialDb);
+  return initialDb;
 }
 
-function seedData() {
-  const db = getDb();
+function saveDb(db: Database) {
+  ensureDir();
+  fs.writeFileSync(dbFile, JSON.stringify(db, null, 2));
+}
+
+function seedData(db: Database) {
   const now = new Date();
+  const meterIds = ['METER-001', 'METER-002', 'METER-003'];
   
-  // Insert sample readings for 3 meters over past 30 days
-  const meters = ['METER-001', 'METER-002', 'METER-003'];
-  const readingsStmt = db.prepare(`
-    INSERT INTO meter_readings (meter_id, reading_value, flow_rate, temperature, pressure, timestamp)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `);
-  
-  for (let daysAgo = 30; daysAgo >= 0; daysAgo--) {
-    const date = new Date(now);
-    date.setDate(date.getDate() - daysAgo);
+  // Generate 30 days of hourly readings
+  for (let i = 0; i < 720; i++) {
+    const timestamp = new Date(now.getTime() - i * 60 * 60 * 1000);
     
-    // 4 readings per day per meter
-    for (let i = 0; i < 4; i++) {
-      date.setHours(date.getHours() + 6);
+    for (const meterId of meterIds) {
+      // Base flow rate with variation
+      let flowRate = 15 + Math.random() * 10;
       
-      for (const meter of meters) {
-        const baseFlow = meter === 'METER-002' ? 35 : 25; // METER-002 is high
-        const anomaly = daysAgo === 5 && meter === 'METER-002' ? 15 : 0; // Spike 5 days ago
-        const flow = baseFlow + Math.random() * 10 + anomaly;
-        
-        readingsStmt.run(
-          meter,
-          Math.random() * 1000 + 100,
-          flow,
-          15 + Math.random() * 5,
-          2.5 + Math.random() * 0.5,
-          date.toISOString()
-        );
+      // Add anomaly for METER-002 on certain hours
+      if (meterId === 'METER-002' && i > 500 && i < 520) {
+        flowRate = 65 + Math.random() * 15; // Spike indicating potential leak
       }
+      
+      const reading: MeterReading = {
+        id: db.meter_readings.length + 1,
+        meter_id: meterId,
+        reading_value: Math.random() * 1000 + 5000,
+        flow_rate: Math.round(flowRate * 10) / 10,
+        temperature: 18 + Math.random() * 8,
+        pressure: 3.5 + Math.random() * 0.5,
+        timestamp: timestamp.toISOString()
+      };
+      
+      db.meter_readings.push(reading);
     }
   }
-
-  // Insert alerts
-  const alertsStmt = db.prepare(`
-    INSERT INTO alerts (meter_id, alert_type, severity, message, leak_probability, is_resolved, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  alertsStmt.run(
-    'METER-002',
-    'ANOMALY_DETECTED',
-    'HIGH',
-    'Unusual flow spike detected at 2:15 PM',
-    0.87,
-    0,
-    new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString()
-  );
-
-  alertsStmt.run(
-    'METER-001',
-    'HIGH_FLOW',
-    'MEDIUM',
-    'Flow rate 22% above normal average',
-    0.34,
-    1,
-    new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString()
-  );
-
-  alertsStmt.run(
-    'METER-003',
-    'PRESSURE_LOW',
-    'LOW',
-    'Pressure dropped below threshold',
-    0.12,
-    1,
-    new Date(Date.now() - 1 * 24 * 60 * 60 * 1000).toISOString()
-  );
+  
+  // Add alerts
+  db.alerts = [
+    {
+      id: 1,
+      meter_id: 'METER-002',
+      alert_type: 'ABNORMAL_FLOW',
+      severity: 'HIGH',
+      message: 'Abnormal flow pattern detected - potential leak',
+      leak_probability: 0.87,
+      is_resolved: false,
+      created_at: new Date(now.getTime() - 12 * 60 * 60 * 1000).toISOString()
+    },
+    {
+      id: 2,
+      meter_id: 'METER-002',
+      alert_type: 'PRESSURE_DROP',
+      severity: 'MEDIUM',
+      message: 'Pressure drop detected',
+      leak_probability: 0.45,
+      is_resolved: false,
+      created_at: new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString()
+    },
+    {
+      id: 3,
+      meter_id: 'METER-001',
+      alert_type: 'TEMPERATURE_ANOMALY',
+      severity: 'LOW',
+      message: 'Unusual temperature reading',
+      leak_probability: 0.15,
+      is_resolved: true,
+      created_at: new Date(now.getTime() - 48 * 60 * 60 * 1000).toISOString()
+    }
+  ];
 }
 
-export function closeDb() {
-  if (db) {
-    db.close();
-    db = null;
+export function getMeters() {
+  const db = loadDb();
+  
+  const meterStats = new Map<string, any>();
+  
+  for (const reading of db.meter_readings) {
+    if (!meterStats.has(reading.meter_id)) {
+      meterStats.set(reading.meter_id, {
+        meter_id: reading.meter_id,
+        readings: [],
+        flows: []
+      });
+    }
+    const stat = meterStats.get(reading.meter_id)!;
+    stat.readings.push(reading.reading_value);
+    stat.flows.push(reading.flow_rate);
   }
+  
+  const meters = Array.from(meterStats.values()).map(stat => {
+    const readings = stat.readings;
+    const flows = stat.flows;
+    
+    const alerts = db.alerts.filter(a => a.meter_id === stat.meter_id);
+    const activeAlerts = alerts.filter(a => !a.is_resolved);
+    
+    const latestReading = db.meter_readings
+      .filter(r => r.meter_id === stat.meter_id)
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())[0];
+    
+    return {
+      meter_id: stat.meter_id,
+      reading_count: readings.length,
+      avg_flow: Math.round((flows.reduce((a: number, b: number) => a + b, 0) / flows.length) * 10) / 10,
+      max_flow: Math.max(...flows),
+      min_flow: Math.min(...flows),
+      last_reading: latestReading?.timestamp,
+      total_consumption: Math.round(readings.reduce((a: number, b: number) => a + b, 0) / 1000) / 10,
+      alerts_total: alerts.length,
+      alerts_active: activeAlerts.length,
+      risk_level: activeAlerts.length > 0 ? 'CRITICAL' : (alerts.length > 2 || Math.max(...flows) > 40) ? 'HIGH' : alerts.length > 0 ? 'MEDIUM' : 'LOW',
+      latest_alert: activeAlerts[0]
+    };
+  });
+  
+  return meters;
+}
+
+export function getMeterById(meterId: string) {
+  const db = loadDb();
+  
+  const readings = db.meter_readings
+    .filter(r => r.meter_id === meterId)
+    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  
+  const alerts = db.alerts.filter(a => a.meter_id === meterId);
+  
+  return {
+    meter_id: meterId,
+    readings: readings.slice(0, 168), // Last 7 days hourly
+    alerts: alerts.slice(0, 20),
+    stats: {
+      total_readings: readings.length,
+      avg_flow: Math.round((readings.reduce((a: number, b: MeterReading) => a + b.flow_rate, 0) / readings.length) * 10) / 10,
+      max_flow: Math.max(...readings.map(r => r.flow_rate)),
+      min_flow: Math.min(...readings.map(r => r.flow_rate))
+    }
+  };
+}
+
+export function getAlerts() {
+  const db = loadDb();
+  
+  return {
+    alerts: db.alerts,
+    stats: {
+      total: db.alerts.length,
+      active: db.alerts.filter(a => !a.is_resolved).length,
+      high_severity: db.alerts.filter(a => a.severity === 'HIGH').length,
+      medium_severity: db.alerts.filter(a => a.severity === 'MEDIUM').length,
+      low_severity: db.alerts.filter(a => a.severity === 'LOW').length
+    }
+  };
 }
